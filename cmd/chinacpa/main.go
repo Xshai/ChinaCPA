@@ -183,8 +183,5 @@ func main() {
 		WriteTimeout: time.Duration(cfg.Server.WriteTimeoutSeconds) * time.Second,
 	}
 	host := "127.0.0.1" + cfg.Listen
-	log.Printf("ChinaCPA 启动: 面板 http://%s/ 接口 http://%s/v1 账号 %d 个", host, host, len(pl.Accounts()))
-	if err := srv.ListenAndServe(); err != nil {
-		log.Fatalf("HTTP 服务退出: %v", err)
-	}
+	runWindows(srv, sched, cfg.DataDir, "http://"+host+"/", len(pl.Accounts()))
 }

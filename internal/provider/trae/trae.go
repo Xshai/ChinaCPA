@@ -1205,6 +1205,8 @@ func prepareBody(src []byte, modelName, scene string) []byte {
 	obj["function"] = scene
 	obj["config_name"] = modelName
 	obj["model"] = modelName
+	// 2026-12 上游对 llm_utils_chat 强制要求 usage，缺失会直接返回 4011 access_rejected [U002]
+	obj["usage"] = "chat"
 	// Trae 上游 FunctionDefinition.parameters 只接受字符串，OpenAI 协议是对象
 	provider.NormalizeToolParamsString(obj)
 	if msgs, ok := obj["messages"].([]any); ok {
