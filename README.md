@@ -147,6 +147,9 @@ curl http://127.0.0.1:8318/v1/chat/completions \
     "image_daily_limit": 50,            // 单账号每日生图上限（张）
     "video_daily_limit": 10             // 单账号每日生视频上限（条）
   },
+  "trae": {
+    "task_channel": "auto"              // Trae 对话通道：auto(默认,solo 优先+风控/故障回退加密任务通道) / solo(仅旧 SOLO) / task(加密任务通道优先)
+  },
   "model_aliases": {},                  // 可选模型别名映射
   "pricing": {
     "file": "",                         // 可选自定义单价表路径（缺省 data/pricing.json）

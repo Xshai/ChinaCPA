@@ -228,8 +228,9 @@ func (p *Provider) Checkin(ctx context.Context, a *model.Account) (*model.Checki
 			if reward <= 0 {
 				reward = 200
 			}
-			// 生产环境与其他渠道保持一致，仅走轻量 HTTP 巡检与流水同步，不在后台拉起浏览器/桌面客户端子进程占用资源
-			if p.cdpTestPort > 0 {
+			// 线上域名统一走原版无头客户端 BDTicket 自动签到（不新增配置开关）；
+			// 本地测试桩仍保持轻量 HTTP 行为，避免单测拉起真实客户端子进程。
+			if p.origin() == dbOrigin || p.cdpTestPort > 0 {
 				claimed, earned, cerr := p.claimCheckinViaCDP(ctx, a, usedQ, firstNonEmptyStr(scene, doubaoDefaultCheckinScene), reward)
 				if claimed {
 					if earned <= 0 {

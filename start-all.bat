@@ -4,7 +4,7 @@ title ChinaCPA 一键启动 (网关 + Pulse 侧边栏)
 cd /d "%~dp0"
 
 echo [1/2] 正在启动 ChinaCPA 后端网关...
-start "ChinaCPA Gateway" "%~dp0chinacpa.exe" -config config.json
+start "ChinaCPA Gateway" /B "%~dp0chinacpa.exe" -config config.json
 
 if exist "%~dp0rail.exe" (
   echo [2/2] 正在启动 Pulse 质感悬浮桌面挂件 (rail.exe)...

@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -68,6 +69,11 @@ type Provider struct {
 	// catalogMu 模型目录缓存（model → scene）
 	catalogMu sync.Mutex
 	catalog   map[string]string
+
+	// channelMode 对话通道编排：auto（默认，solo 优先 + 风控回退 task）/ solo / task
+	channelMode string
+	// taskPref 账号级 task 通道优先记忆（进程内，成功后 1h）
+	taskPref taskPref
 }
 
 type loginPending struct {
@@ -119,8 +125,10 @@ func New() *Provider {
 		deviceRegistrar: func(ctx context.Context) (string, error) {
 			return registerDesktopDevice(ctx, regHTTP)
 		},
-		sessions: map[string]*loginPending{},
-		catalog:  map[string]string{},
+		sessions:    map[string]*loginPending{},
+		catalog:     map[string]string{},
+		channelMode: channelAuto,
+		taskPref:    taskPref{until: map[string]time.Time{}},
 	}
 }
 
@@ -648,9 +656,9 @@ func (p *Provider) exchangeAuthCode(ctx context.Context, a *model.Account, authC
 }
 
 // refreshTokenExchange 刷新访问令牌：
-// - v3 PKCE 账号（ono9krqynydwx5 + DevicePrivateKey）：调用 POST /trae/api/v3/oauth/ExchangeToken，
-//   携带 DeviceInfo 与 EC P-256 DeviceProof 签名（对齐 Trae CN 3.4.28 exchangeTokenByRefreshToken）；
-// - 旧版 refresh token（en1oxy7wnw8j9n）：回退 /cloudide/api/v3/trae/oauth/ExchangeToken。
+//   - v3 PKCE 账号（ono9krqynydwx5 + DevicePrivateKey）：调用 POST /trae/api/v3/oauth/ExchangeToken，
+//     携带 DeviceInfo 与 EC P-256 DeviceProof 签名（对齐 Trae CN 3.4.28 exchangeTokenByRefreshToken）；
+//   - 旧版 refresh token（en1oxy7wnw8j9n）：回退 /cloudide/api/v3/trae/oauth/ExchangeToken。
 func (p *Provider) refreshTokenExchange(ctx context.Context, a *model.Account, force bool) (bool, error) {
 	ugChanged := p.ensureUgDeviceID(ctx, a)
 	if strings.TrimSpace(a.RefreshToken) == "" {
@@ -1247,7 +1255,29 @@ func prepareBody(src []byte, modelName, scene string) []byte {
 	return out
 }
 
+// effectiveMode 返回该账号本次实际优先使用的通道：
+// solo 模式恒为主通道；task 模式恒为加密任务通道；auto 下账号在 task 成功后
+// 的记忆期内优先 task，否则走 solo。
+func (p *Provider) effectiveMode(a *model.Account) string {
+	switch p.channelMode {
+	case channelSolo:
+		return channelSolo
+	case channelTask:
+		return channelTask
+	default: // auto（含未配置/非法值，New 已默认 auto）
+		if p.taskRemembered(a.UID) {
+			return channelTask
+		}
+		return channelSolo
+	}
+}
+
 // ChatStream 转发对话：恒流式出站，按客户端要求输出 SSE 或聚合 JSON。
+// 双通道编排（见 effectiveMode）：
+//   - solo 优先：主通道返回 HTTP>=400 或首帧门控判定为软风控/限流/上游故障/
+//     空回复时，auto 模式同账号无感回退加密 task 通道；task 成功后记忆 1h。
+//   - task 优先（显式 task 模式或 auto 记忆命中）：task 失败一律降级 solo；
+//     solo 成功则清除该账号的 task 优先记忆，避免反复撞坏通道。
 func (p *Provider) ChatStream(ctx context.Context, a *model.Account, modelName string, body []byte) (*provider.ChatResult, error) {
 	wantStream := false
 	var probe struct {
@@ -1256,45 +1286,204 @@ func (p *Provider) ChatStream(ctx context.Context, a *model.Account, modelName s
 	if json.Unmarshal(body, &probe) == nil {
 		wantStream = probe.Stream
 	}
+	uid := a.UID
+
+	if p.effectiveMode(a) == channelTask {
+		if tr := p.runTask(ctx, a, modelName, body, wantStream); tr != nil && tr.Err == nil && tr.Status < 400 {
+			p.rememberTask(uid)
+			log.Printf("trae[%s] 加密 task 通道请求成功（指纹 TraeClient/TTNet %s）", uid, taskVersion)
+			return tr, nil
+		} else {
+			if tr != nil {
+				log.Printf("trae[%s] task 优先通道失败：%s；降级 solo 主通道", uid, describeChanResult(tr))
+				if tr.Body != nil {
+					_ = tr.Body.Close()
+				}
+			}
+			// task 通道不可用（协议不支持当前消息形态/加密端点故障/门控错误）：降级 solo。
+			if sr := p.runSolo(ctx, a, modelName, body, wantStream); sr != nil && sr.Err == nil && sr.Status < 400 {
+				p.forgetTask(uid)
+				return sr, nil
+			} else if sr != nil {
+				return sr, nil
+			}
+			return tr, nil
+		}
+	}
+
+	sr := p.runSolo(ctx, a, modelName, body, wantStream)
+	if sr != nil && sr.Err == nil && sr.Status < 400 {
+		return sr, nil
+	}
+	if p.channelMode == channelSolo || !soloFailureFallbackable(sr) {
+		if sr != nil && sr.Err != nil {
+			log.Printf("trae[%s] solo 通道失败且不触发 task 回退：%s", uid, describeChanResult(sr))
+		}
+		return sr, nil
+	}
+	// auto：主通道软风控/配额耗尽/上游故障/空回复 → 同账号回退加密 task（Work 积分池）。
+	log.Printf("trae[%s] solo 通道失败（%s），同账号回退加密 task 通道（指纹 %s）",
+		uid, describeChanResult(sr), taskVersion)
+	tr := p.runTask(ctx, a, modelName, body, wantStream)
+	if tr != nil && tr.Err == nil && tr.Status < 400 {
+		if sr != nil && sr.Body != nil {
+			_ = sr.Body.Close()
+		}
+		p.rememberTask(uid)
+		log.Printf("trae[%s] 加密 task 通道回退成功，该账号 1h 内优先 task", uid)
+		return tr, nil
+	}
+	// task 也失败：优先返回 solo 的错误（状态码/业务码分类更贴近主通道）。
+	if tr != nil {
+		log.Printf("trae[%s] 加密 task 通道回退也失败：%s（最终返回 solo 错误）", uid, describeChanResult(tr))
+		if tr.Body != nil {
+			_ = tr.Body.Close()
+		}
+	}
+	return sr, nil
+}
+
+// describeChanResult 精简描述一次通道结果的失败原因（控制台实测日志用）。
+func describeChanResult(r *provider.ChatResult) string {
+	if r == nil {
+		return "nil result"
+	}
+	if r.Err != nil {
+		return fmt.Sprintf("status=%d code=%s kind=%d msg=%s",
+			r.Err.Status, r.Err.Code, r.Err.Kind, truncate(r.Err.Msg, 160))
+	}
+	return fmt.Sprintf("http_status=%d", r.Status)
+}
+
+// soloFailureFallbackable 判断主通道失败是否值得换加密 task 通道再试一次。
+// 对齐 work2api 的软限流/上游故障/空回复回退；并额外纳入配额类（4008/1005）——
+// llm_utils_chat 消耗 IDE 积分池(product 208)，而 create_agent_task 走独立的
+// Work 积分池(product 209，签到积分)，IDE 额度耗尽时第二通道仍可能可用。
+// 认证失效(401/1001)与普通客户端参数错误(400)不换通道。
+func soloFailureFallbackable(r *provider.ChatResult) bool {
+	if r == nil {
+		return false
+	}
+	if r.Err == nil {
+		return r.Status >= 500
+	}
+	e := r.Err
+	if e.Status >= 500 {
+		return true
+	}
+	switch e.Kind {
+	case provider.ErrRate, provider.ErrUpstream, provider.ErrQuota:
+		return true
+	}
+	if provider.IsRetryable(e) { // 11128 风控闸门：换不同端点/指纹的 task 通道值得一试
+		return true
+	}
+	switch e.Code {
+	case "4011", "empty_reply":
+		return true
+	}
+	return false
+}
+
+// runSolo 走主通道 llm_utils_chat（明文 JSON + SOLO SSE，Trae/3.4.28 指纹）。
+// 流式路径在返回前做首帧门控：门控错误收进 ChatResult.Err，交由 ChatStream 回退。
+func (p *Provider) runSolo(ctx context.Context, a *model.Account, modelName string, body []byte, wantStream bool) *provider.ChatResult {
 	prepared := prepareBody(body, modelName, p.sceneFor(modelName))
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, agentHost+epChat, bytes.NewReader(prepared))
 	if err != nil {
-		return nil, err
+		return &provider.ChatResult{Err: provider.AsError(err)}
 	}
 	p.soloHeaders(req, a, true)
 	resp, err := p.streamHTTP.Do(req)
 	if err != nil {
-		return nil, err
+		return &provider.ChatResult{Err: provider.AsError(err)}
 	}
 	if resp.StatusCode >= 400 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		resp.Body.Close()
-		return &provider.ChatResult{Status: resp.StatusCode, RespBody: raw, Err: classify(resp.StatusCode, raw)}, nil
+		_ = resp.Body.Close()
+		return &provider.ChatResult{Status: resp.StatusCode, RespBody: raw, Err: classify(resp.StatusCode, raw)}
 	}
-	if wantStream {
-		var src io.ReadCloser = resp.Body
-		if df := os.Getenv("TRAE_DEBUG"); df != "" {
-			if f, err := os.OpenFile(df, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
-				src = struct {
-					io.Reader
-					io.Closer
-				}{io.TeeReader(resp.Body, f), resp.Body}
-			}
+	if !wantStream {
+		agg, aerr := aggregateSolo(resp.Body, a.UID, p, modelName)
+		_ = resp.Body.Close()
+		if aerr != nil {
+			return &provider.ChatResult{Err: provider.AsError(aerr)}
 		}
 		return &provider.ChatResult{
-			Body:        newSoloToOpenAIStream(src, a.UID, p, modelName),
-			ContentType: "text/event-stream",
-		}, nil
+			Body:        io.NopCloser(bytes.NewReader(agg)),
+			ContentType: "application/json",
+		}
 	}
-	agg, err := aggregateSolo(resp.Body, a.UID, p, modelName)
-	resp.Body.Close()
+	var src io.ReadCloser = resp.Body
+	if df := os.Getenv("TRAE_DEBUG"); df != "" {
+		if f, oerr := os.OpenFile(df, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); oerr == nil {
+			src = struct {
+				io.Reader
+				io.Closer
+			}{io.TeeReader(resp.Body, f), resp.Body}
+		}
+	}
+	st := newSoloToOpenAIStream(src, a.UID, p, modelName)
+	if gerr := st.prime(); gerr != nil {
+		_ = st.Close()
+		return &provider.ChatResult{Err: gerr}
+	}
+	return &provider.ChatResult{Body: st, ContentType: "text/event-stream"}
+}
+
+// runTask 走加密 Agent Task 通道 create_agent_task（TraeClient/TTNet + 3.4.38
+// 指纹）。当前轮含图片等无法压扁成单条 agent query 的消息时返回 task_unsupported。
+func (p *Provider) runTask(ctx context.Context, a *model.Account, modelName string, body []byte, wantStream bool) *provider.ChatResult {
+	var bodyMap map[string]any
+	if err := json.Unmarshal(body, &bodyMap); err != nil {
+		return &provider.ChatResult{Err: &provider.Error{Kind: provider.ErrClient, Code: "bad_request", Msg: "请求体不是合法 JSON"}}
+	}
+	prompt, system, tools := taskPrompt(bodyMap)
+	if prompt == "" {
+		return &provider.ChatResult{Err: &provider.Error{
+			Kind: provider.ErrClient, Code: "task_unsupported",
+			Msg: "当前消息无法无损转换为 Trae 任务通道（可能包含未重新附上的图片或无有效文本）",
+		}}
+	}
+	effort := ""
+	if v, ok := bodyMap["reasoning_effort"].(string); ok {
+		effort = v
+	}
+	if rc, ok := bodyMap["reasoning"].(map[string]any); ok {
+		if e, ok := rc["effort"].(string); ok {
+			effort = e
+		}
+	}
+	req, err := buildTaskRequest(ctx, a, modelName, taskConversationID(ctx), effort, prompt, system, tools)
 	if err != nil {
-		return nil, err
+		return &provider.ChatResult{Err: provider.AsError(err)}
+	}
+	resp, err := p.streamHTTP.Do(req)
+	if err != nil {
+		return &provider.ChatResult{Err: provider.AsError(err)}
+	}
+	if resp.StatusCode >= 400 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		_ = resp.Body.Close()
+		return &provider.ChatResult{Status: resp.StatusCode, RespBody: raw, Err: classify(resp.StatusCode, raw)}
+	}
+	st := newTaskStreamReader(resp.Body, tools, a.UID, modelName)
+	if gerr := st.prime(); gerr != nil {
+		_ = st.Close()
+		return &provider.ChatResult{Err: gerr}
+	}
+	if wantStream {
+		return &provider.ChatResult{Body: st, ContentType: "text/event-stream"}
+	}
+	agg, _, _, aerr := provider.AggregateOpenAISSE(st, modelName)
+	_ = st.Close()
+	if aerr != nil {
+		return &provider.ChatResult{Err: provider.AsError(aerr)}
 	}
 	return &provider.ChatResult{
 		Body:        io.NopCloser(bytes.NewReader(agg)),
 		ContentType: "application/json",
-	}, nil
+	}
 }
 
 // classify 错误分类（HTTP 状态 + body 业务码）。

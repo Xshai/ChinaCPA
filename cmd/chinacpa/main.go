@@ -53,11 +53,33 @@ func main() {
 	wbi := workbuddy.New("global")
 	qw := qwen.New(cfg.Qwen.DailyRequestLimit)
 	tr := trae.New()
+	tr.SetChannelMode(cfg.Trae.TaskChannel)
 	qd := qoder.New("cn")
 	qdi := qoder.New("intl")
 	qww := qwenwork.New()
 	db := doubao.New(cfg.Doubao.ImageDailyLimit, cfg.Doubao.VideoDailyLimit)
 	db.DataDir = cfg.DataDir
+	if ac := cfg.Doubao.AgentContext; ac.Enabled && ac.ProjectID != "" {
+		db.SetAgentContext(&doubao.AgentContext{
+			Enabled:     true,
+			ProjectID:   ac.ProjectID,
+			ProjectName: ac.ProjectName,
+			DeviceName:  ac.DeviceName,
+			Workspace:   ac.Workspace,
+			FolderName:  ac.FolderName,
+			ClientEnvID: ac.ClientEnvID,
+			SandboxID:   ac.SandboxID,
+			SharedPaths: ac.SharedPaths,
+			SkillPaths:  ac.SkillPaths,
+			Folders: func() []doubao.AgentFolder {
+				out := make([]doubao.AgentFolder, 0, len(ac.Folders))
+				for _, f := range ac.Folders {
+					out = append(out, doubao.AgentFolder{FolderName: f.FolderName, Path: f.Path, IsPrimary: f.IsPrimary})
+				}
+				return out
+			}(),
+		})
+	}
 
 	// pool
 	provs := []provider.Provider{wb, wbi, qw, tr, qd, qdi, qww, db}

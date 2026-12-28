@@ -60,7 +60,24 @@ type cdpBrowserSession struct {
 	clientAid string
 	clientVer string
 
+	exitMu     sync.Mutex
+	exitErr    error
+	stderrText string
+
 	closeOnce sync.Once
+}
+
+func (b *cdpBrowserSession) setExit(err error, stderr string) {
+	b.exitMu.Lock()
+	b.exitErr = err
+	b.stderrText = stderr
+	b.exitMu.Unlock()
+}
+
+func (b *cdpBrowserSession) exitReason() (error, string) {
+	b.exitMu.Lock()
+	defer b.exitMu.Unlock()
+	return b.exitErr, b.stderrText
 }
 
 func (b *cdpBrowserSession) exited() bool {
@@ -135,10 +152,15 @@ func (b *cdpBrowserSession) closeWithMode(keepProfile bool) {
 	})
 }
 
+type clientCacheEntry struct {
+	key     string
+	clients []doubaoClientSpec
+	at      time.Time
+}
+
 var (
 	clientCacheMu sync.Mutex
-	clientCached  doubaoClientSpec
-	clientCacheAt time.Time
+	clientCache   clientCacheEntry
 )
 
 func readClientManifestVersion(binPath, fallback string) string {
@@ -191,27 +213,58 @@ func buildClientSpecFromExe(binPath string) doubaoClientSpec {
 	}
 }
 
-// findDoubaoClient 优先发现本机安装的豆包工作（DoubaoWork.exe）或豆包桌面端（Doubao.exe）内核，
-// 未安装时自动回落 Chrome / Edge 无头模式（全程支持 --headless=new 静默后台执行，零弹窗）。
-func findDoubaoClient() doubaoClientSpec {
-	if custom := strings.TrimSpace(os.Getenv("CHINACPA_DOUBAO_CLIENT")); custom != "" {
-		if st, err := os.Stat(custom); err == nil && !st.IsDir() {
-			return buildClientSpecFromExe(custom)
+// doubaoExeInDir 在给定安装目录内定位真正的桌面内核，排除 launcher 壳程序
+// （launcher 只负责拉起主进程，直接带 --remote-debugging-port 启动会立即退出）。
+func doubaoExeInDir(dir, name string) string {
+	for _, cand := range []string{
+		filepath.Join(dir, "app", name),
+		filepath.Join(dir, name),
+	} {
+		if strings.EqualFold(filepath.Base(filepath.Dir(cand)), "launcher") {
+			continue
+		}
+		if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+			return cand
 		}
 	}
+	return ""
+}
+
+// collectDoubaoClients 收集本机所有可用于 CDP 的客户端，按优先级排列：
+// Doubao.exe（aid=582478，支持全自动签到）> DoubaoWork.exe > Chrome / Edge。
+// 换电脑后若首选客户端秒退，可依次回退到下一个候选，而不是直接退回 HTTP 模式。
+func collectDoubaoClients() []doubaoClientSpec {
+	customClient := strings.TrimSpace(os.Getenv("CHINACPA_DOUBAO_CLIENT"))
+	customBrowser := strings.TrimSpace(os.Getenv("CHINACPA_BROWSER"))
+	cacheKey := customClient + "\x00" + customBrowser
 	clientCacheMu.Lock()
-	if clientCached.BinPath != "" && time.Since(clientCacheAt) < 5*time.Minute {
-		if st, err := os.Stat(clientCached.BinPath); err == nil && !st.IsDir() {
-			res := clientCached
-			clientCacheMu.Unlock()
-			return res
-		}
+	if clientCache.clients != nil && clientCache.key == cacheKey && time.Since(clientCache.at) < 5*time.Minute {
+		res := clientCache.clients
+		clientCacheMu.Unlock()
+		return res
 	}
 	clientCacheMu.Unlock()
 
-	var found string
+	var out []doubaoClientSpec
+	seen := make(map[string]bool)
+	add := func(paths ...string) {
+		for _, p := range paths {
+			if p == "" || seen[strings.ToLower(p)] {
+				continue
+			}
+			seen[strings.ToLower(p)] = true
+			out = append(out, buildClientSpecFromExe(p))
+		}
+	}
+
+	if customClient != "" {
+		if st, err := os.Stat(customClient); err == nil && !st.IsDir() {
+			add(customClient)
+		}
+	}
+
+	var dbCands, workCands []string
 	if runtime.GOOS == "windows" {
-		var workCands, dbCands []string
 		roots := []string{
 			os.Getenv("LOCALAPPDATA"),
 			os.Getenv("ProgramFiles"),
@@ -224,52 +277,48 @@ func findDoubaoClient() doubaoClientSpec {
 			if r == "" {
 				continue
 			}
-			workCands = append(workCands,
-				filepath.Join(r, `DoubaoWork\app\DoubaoWork.exe`),
-				filepath.Join(r, `DoubaoWork\Application\DoubaoWork.exe`),
-			)
-			dbCands = append(dbCands,
-				filepath.Join(r, `Doubao\app\Doubao.exe`),
-				filepath.Join(r, `Doubao\Application\Doubao.exe`),
-			)
-		}
-		// 优先选择豆包桌面端 Doubao.exe（aid=582478，上游云控启用 BDTicket 签名 stage=ready，支持全自动签到），
-		// 其次回退豆包工作 DoubaoWork.exe（同账号额度互通）
-		for _, c := range dbCands {
-			if st, err := os.Stat(c); err == nil && !st.IsDir() {
-				found = c
-				break
+			for _, base := range []string{`Doubao`, `Doubao\Application\Doubao`} {
+				if c := doubaoExeInDir(filepath.Join(r, base), "Doubao.exe"); c != "" {
+					dbCands = append(dbCands, c)
+				}
 			}
-		}
-		if found == "" {
-			wExe, dExe := discoverDoubaoFromRegistry()
-			if dExe != "" {
-				found = dExe
-			} else if wExe != "" {
-				found = wExe
-			}
-		}
-		if found == "" {
-			for _, c := range workCands {
-				if st, err := os.Stat(c); err == nil && !st.IsDir() {
-					found = c
-					break
+			for _, base := range []string{`DoubaoWork`, `DoubaoWork\Application\DoubaoWork`} {
+				if c := doubaoExeInDir(filepath.Join(r, base), "DoubaoWork.exe"); c != "" {
+					workCands = append(workCands, c)
 				}
 			}
 		}
+		wExe, dExe := discoverDoubaoFromRegistry()
+		if dExe != "" {
+			dbCands = append([]string{dExe}, dbCands...)
+		}
+		if wExe != "" {
+			workCands = append([]string{wExe}, workCands...)
+		}
 	}
-	if found == "" {
-		found = findBrowserBinary()
+	add(dbCands...)
+	add(workCands...)
+	if customBrowser != "" {
+		if st, err := os.Stat(customBrowser); err == nil && !st.IsDir() {
+			add(customBrowser)
+		}
 	}
-	if found == "" {
+	if b := findBrowserBinary(); b != "" {
+		add(b)
+	}
+	clientCacheMu.Lock()
+	clientCache = clientCacheEntry{key: cacheKey, clients: out, at: time.Now()}
+	clientCacheMu.Unlock()
+	return out
+}
+
+// findDoubaoClient 返回优先级最高的可用客户端，复用 collectDoubaoClients 的缓存。
+func findDoubaoClient() doubaoClientSpec {
+	clients := collectDoubaoClients()
+	if len(clients) == 0 {
 		return doubaoClientSpec{}
 	}
-	spec := buildClientSpecFromExe(found)
-	clientCacheMu.Lock()
-	clientCached = spec
-	clientCacheAt = time.Now()
-	clientCacheMu.Unlock()
-	return spec
+	return clients[0]
 }
 
 func discoverDoubaoFromRegistry() (workExe, doubaoExe string) {
@@ -282,40 +331,45 @@ func discoverDoubaoFromRegistry() (workExe, doubaoExe string) {
 		`HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall`,
 		`HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall`,
 	} {
-		cmd := exec.CommandContext(rctx, "reg", "query", hive, "/s", "/v", "UninstallString")
+		cmd := exec.CommandContext(rctx, "reg", "query", hive, "/s")
 		hideBrowserWindow(cmd)
 		out, err := cmd.Output()
 		if err != nil {
 			continue
 		}
 		for _, line := range strings.Split(string(out), "\n") {
-			idx := strings.Index(strings.ToLower(line), "reg_sz")
-			if idx < 0 {
+			// 同时兼容 UninstallString / DisplayIcon / InstallLocation 三种注册表写法，
+			// 覆盖不同电脑上安装器只写其中部分字段的情况。
+			lower := strings.ToLower(line)
+			if !strings.Contains(lower, "reg_sz") &&
+				!strings.Contains(lower, "reg_expand_sz") {
 				continue
 			}
-			val := strings.TrimSpace(line[idx+6:])
+			idx := strings.Index(lower, "reg_sz")
+			if idx < 0 {
+				idx = strings.Index(lower, "reg_expand_sz") + len("reg_expand_sz")
+			} else {
+				idx += len("reg_sz")
+			}
+			val := strings.TrimSpace(line[idx:])
 			val = strings.Trim(val, `"`)
 			if i := strings.Index(strings.ToLower(val), ".exe"); i > 0 {
 				val = strings.Trim(val[:i+4], `"`)
+			} else if !strings.Contains(val, "Doubao") && !strings.Contains(val, "豆包") {
+				continue
 			}
 			dir := filepath.Dir(val)
-			if dir == "" || dir == "." {
+			if dir == "" || dir == "." || strings.EqualFold(filepath.Base(dir), "launcher") {
 				continue
 			}
 			if workExe == "" {
-				cand := filepath.Join(dir, "app", "DoubaoWork.exe")
-				if st, err := os.Stat(cand); err == nil && !st.IsDir() {
-					workExe = cand
-				}
+				workExe = doubaoExeInDir(dir, "DoubaoWork.exe")
 			}
 			if doubaoExe == "" {
-				cand := filepath.Join(dir, "app", "Doubao.exe")
-				if st, err := os.Stat(cand); err == nil && !st.IsDir() {
-					doubaoExe = cand
-				}
+				doubaoExe = doubaoExeInDir(dir, "Doubao.exe")
 			}
 			if doubaoExe != "" {
-				return workExe, doubaoExe
+				continue
 			}
 		}
 	}
@@ -402,7 +456,10 @@ func allocLocalPort() (int, error) {
 	return ln.Addr().(*net.TCPAddr).Port, nil
 }
 
-func launchHeadlessClient(client doubaoClientSpec, profileDir string, port int) (*cdpBrowserSession, error) {
+// nativeHeadlessArgs 构造原生客户端静默启动参数。
+// variant=0 为默认零弹窗参数；后续变体逐项放宽，兼容不同电脑上启动器对
+// --no-startup-window / 屏外坐标 / GPU 参数的差异（均不使用 --headless=new，避免跳过 bdticket.dll 加载）。
+func nativeHeadlessArgs(profileDir string, port, variant int) []string {
 	args := []string{
 		"--user-data-dir=" + profileDir,
 		fmt.Sprintf("--remote-debugging-port=%d", port),
@@ -414,47 +471,95 @@ func launchHeadlessClient(client doubaoClientSpec, profileDir string, port int) 
 		"--disk-cache-size=1048576",
 		"--media-cache-size=1048576",
 		"--window-size=1280,860",
+		"--no-proxy-server",
 	}
-	if client.Kind == "browser" {
-		args = append(args,
-			"--headless=new",
-			"--disable-gpu",
-			"--disable-default-apps",
-			"--disable-extensions",
-			"--disable-sync",
-			"--disable-features=msEdgeFirstRunExperience,msWelcomePage,Translate",
-			"--user-agent="+client.UserAgent,
-			"about:blank",
-		)
-	} else {
-		// 原生客户端不能加 --headless=new（否则跳过 ChromeBrowserMainParts 导致 bdticket.dll 不加载）；
-		// 改用 --no-startup-window + 屏外坐标 + HideWindow(SW_HIDE)，并加 --no-proxy-server 绕过本机海外系统代理阻塞。
-		args = append(args,
-			"--no-proxy-server",
-			"--no-startup-window",
-			"--window-position=-32000,-32000",
-		)
+	switch variant {
+	case 0:
+		args = append(args, "--no-startup-window", "--window-position=-32000,-32000")
+	case 1:
+		args = append(args, "--window-position=-32000,-32000")
+	case 2:
+		// 仅 HideWindow 隐藏，不加任何额外启动开关（兼容对 --window-position 敏感的启动器）
+	default:
+		args = append(args, "--disable-gpu", "--no-startup-window", "--window-position=-32000,-32000")
 	}
-	cmd := exec.Command(client.BinPath, args...)
-	hideBrowserWindow(cmd)
-	doneCh := make(chan struct{})
-	if err := cmd.Start(); err != nil {
-		return nil, err
+	return args
+}
+
+func launchHeadlessClient(client doubaoClientSpec, profileDir string, port int) (*cdpBrowserSession, error) {
+	variants := 1
+	if client.Kind != "browser" {
+		variants = 4
 	}
-	go func() {
-		_ = cmd.Wait()
-		close(doneCh)
-	}()
-	return &cdpBrowserSession{
-		binPath:   client.BinPath,
-		client:    client,
-		tmpDir:    profileDir,
-		port:      port,
-		cmd:       cmd,
-		doneCh:    doneCh,
-		clientAid: client.ClientAid,
-		clientVer: client.ClientVer,
-	}, nil
+	var lastErr error
+	for variant := 0; variant < variants; variant++ {
+		var args []string
+		if client.Kind == "browser" {
+			args = []string{
+				"--user-data-dir=" + profileDir,
+				fmt.Sprintf("--remote-debugging-port=%d", port),
+				"--remote-debugging-address=127.0.0.1",
+				"--remote-allow-origins=*",
+				"--no-first-run",
+				"--no-default-browser-check",
+				"--mute-audio",
+				"--disk-cache-size=1048576",
+				"--media-cache-size=1048576",
+				"--window-size=1280,860",
+				"--headless=new",
+				"--disable-gpu",
+				"--disable-default-apps",
+				"--disable-extensions",
+				"--disable-sync",
+				"--disable-features=msEdgeFirstRunExperience,msWelcomePage,Translate",
+				"--user-agent=" + client.UserAgent,
+				"about:blank",
+			}
+		} else {
+			args = nativeHeadlessArgs(profileDir, port, variant)
+		}
+		cmd := exec.Command(client.BinPath, args...)
+		hideBrowserWindow(cmd)
+		var stderrBuf bytes.Buffer
+		cmd.Stderr = &stderrBuf
+		doneCh := make(chan struct{})
+		if err := cmd.Start(); err != nil {
+			lastErr = err
+			continue
+		}
+		bs := &cdpBrowserSession{
+			binPath:   client.BinPath,
+			client:    client,
+			tmpDir:    profileDir,
+			port:      port,
+			cmd:       cmd,
+			doneCh:    doneCh,
+			clientAid: client.ClientAid,
+			clientVer: client.ClientVer,
+		}
+		go func() {
+			waitErr := cmd.Wait()
+			bs.setExit(waitErr, stderrBuf.String())
+			close(doneCh)
+		}()
+		// 启动后短时观察：若进程秒退，立即换下一组参数重试，而不是等到后续扫码/签到阶段才报错。
+		deadline := time.Now().Add(750 * time.Millisecond)
+		for time.Now().Before(deadline) && !bs.exited() {
+			time.Sleep(50 * time.Millisecond)
+		}
+		if !bs.exited() {
+			return bs, nil
+		}
+		waitErr, stderrText := bs.exitReason()
+		detail := strings.TrimSpace(stderrText)
+		if detail == "" && waitErr != nil {
+			detail = waitErr.Error()
+		}
+		lastErr = fmt.Errorf("参数组合 %d 启动后立即退出: %s", variant, truncateRunes(detail, 300))
+		// 启动失败重试必须保留 profile 目录（签到使用持久化 profile，删除会丢失已同步 Cookie 与 BDTicketData）。
+		bs.closeKeepProfile()
+	}
+	return nil, fmt.Errorf("无头客户端 %s 启动失败: %w", client.BinPath, lastErr)
 }
 
 const neotixMetaJS = `(async function(){
@@ -563,10 +668,25 @@ func (p *Provider) startCDPLogin(ctx context.Context, client doubaoClientSpec, s
 
 	bs, err := launchHeadlessClient(client, profileDir, port)
 	if err != nil {
+		sess.cdp = nil
+		sess.qrPNG = nil
 		_ = os.RemoveAll(profileDir)
 		return fmt.Errorf("启动后台无头客户端失败: %w", err)
 	}
 	sess.cdp = bs
+	failCDP := func(err error) error {
+		bs.closeKeepProfile()
+		sess.cdp = nil
+		sess.qrPNG = nil
+		// 同步清理临时登录目录，避免下一个候选客户端启动时读到残留锁文件
+		for i := 0; i < 4; i++ {
+			if os.RemoveAll(profileDir) == nil {
+				break
+			}
+			time.Sleep(150 * time.Millisecond)
+		}
+		return err
+	}
 
 	loginURL := p.origin() + "/client-login-modal"
 	if p.origin() != dbOrigin {
@@ -584,8 +704,12 @@ func (p *Provider) startCDPLogin(ctx context.Context, client doubaoClientSpec, s
 	bdtWaitDeadline := time.Now().Add(6500 * time.Millisecond)
 	for waitCtx.Err() == nil {
 		if bs.exited() {
-			bs.close()
-			return fmt.Errorf("后台无头扫码会话启动后立即退出")
+			waitErr, stderrText := bs.exitReason()
+			detail := strings.TrimSpace(stderrText)
+			if detail == "" && waitErr != nil {
+				detail = waitErr.Error()
+			}
+			return failCDP(fmt.Errorf("后台无头扫码会话启动后立即退出: %s", truncateRunes(detail, 300)))
 		}
 		if client.Kind == "doubaowork" || client.Kind == "doubao" {
 			if client.Kind == "doubao" && time.Now().Before(bdtWaitDeadline) {
@@ -677,7 +801,7 @@ func (p *Provider) startCDPLogin(ctx context.Context, client doubaoClientSpec, s
 		}
 		time.Sleep(350 * time.Millisecond)
 	}
-	return nil
+	return failCDP(fmt.Errorf("后台无头扫码会话等待超时，未能就绪二维码"))
 }
 
 type cdpTargetInfo struct {

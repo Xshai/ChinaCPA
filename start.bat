@@ -15,7 +15,7 @@ if errorlevel 1 (
 where go >NUL 2>NUL
 if not errorlevel 1 (
   echo [ChinaCPA] 构建中...
-  go build -o chinacpa.exe ./cmd/chinacpa
+  go build -ldflags="-H=windowsgui" -o chinacpa.exe ./cmd/chinacpa
   if errorlevel 1 (
     echo [ChinaCPA] 构建失败！未启动新版，请检查上方编译错误。
     pause

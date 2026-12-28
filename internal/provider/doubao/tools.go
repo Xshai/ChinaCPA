@@ -1,6 +1,7 @@
 package doubao
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -164,20 +165,40 @@ func buildPrompt(messages []chatMessage, tools []chatTool, toolChoice json.RawMe
 			"Below is the multi-turn conversation transcript (User / Assistant / Tool Result). Continue from the latest turn and reply directly as the assistant without adding a leading 'Assistant:' label or fabricating subsequent 'User:' turns.")
 	}
 
-	if useTools {
-		sysParts = append(sysParts, renderToolInstructionForMessages(tools, toolChoice, messages))
-	}
-
 	if len(turns) == 1 && len(sysParts) == 0 && strings.HasPrefix(turns[0], "User:\n") {
 		rawUser := strings.TrimPrefix(turns[0], "User:\n")
 		return middleTruncateRunes(rawUser, maxDoubaoPromptRunes, "内容过长已截断")
 	}
 
-	joined := fitPromptBudget(sysParts, turns, maxDoubaoPromptRunes)
-	if joined == "" {
-		return "你好"
+	tail := ""
+	if useTools {
+		// deepseek-v4.1-flash 等模型对埋在长 system 中的泛化「when needed」措辞遵循度很低，
+		// 会反复口头承诺执行却不发出 <tool_call>；实测把简短强约束 + <tools> 说明放在
+		// 整段 prompt 末尾（紧邻用户问题）才能稳定触发工具调用。
+		tail = toolExecutionCue(tools) + "\n" + renderToolInstructionForMessages(tools, toolChoice, messages)
 	}
-	return joined
+	body := fitPromptBudget(sysParts, turns, max(4096, maxDoubaoPromptRunes-utf8.RuneCountInString(tail)))
+	if body == "" {
+		body = "继续"
+	}
+	return middleTruncateRunes(body+"\n\n"+tail, maxDoubaoPromptRunes, "内容过长已截断")
+}
+
+// toolExecutionCue 生成前置的工具执行强约束（含针对当前工具集的具体 <tool_call> 示例）。
+func toolExecutionCue(tools []chatTool) string {
+	slim := make([]slimTool, 0, len(tools))
+	for _, t := range tools {
+		if name := strings.TrimSpace(t.Function.Name); name != "" {
+			slim = append(slim, slimTool{
+				Name:        name,
+				Description: t.Function.Description,
+				Parameters:  t.Function.Parameters,
+			})
+		}
+	}
+	return "IMPORTANT: " + toolCallExample(slim) + " You MUST invoke a tool immediately before answering anything about the workspace. " +
+		"Never guess from the directory name, never ask for confirmation, never reply with prose alone. " +
+		"Output ONLY valid JSON inside <tool_call>, no extra braces or code fences."
 }
 
 // sanitizeAgentSystemBoilerplate 净化 Claude Code / ZCode 内置系统提示词中的固定英文安全免责声明段：
@@ -486,13 +507,14 @@ func renderToolInstruction(tools []chatTool, toolChoice json.RawMessage) string 
 	return renderToolInstructionForMessages(tools, toolChoice, nil)
 }
 
-func renderToolInstructionForMessages(tools []chatTool, toolChoice json.RawMessage, messages []chatMessage) string {
-	type slimTool struct {
-		Name        string          `json:"name"`
-		Description string          `json:"description,omitempty"`
-		Parameters  json.RawMessage `json:"parameters,omitempty"`
-	}
+// slimTool 用于 <tools> 提示词渲染的精简工具定义。
+type slimTool struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	Parameters  json.RawMessage `json:"parameters,omitempty"`
+}
 
+func renderToolInstructionForMessages(tools []chatTool, toolChoice json.RawMessage, messages []chatMessage) string {
 	forcedToolName, forcedHint := parseToolChoiceHint(toolChoice)
 
 	// 先构建全量列表：工具数量较少且总长在预算内时保留完整描述与 Schema
@@ -562,6 +584,67 @@ func wrapToolsXML(rawToolsJSON, forcedHint string) string {
 		"When you need to call one or more tools, output ONLY XML blocks in this exact format (one block per tool call, valid JSON inside, no markdown code fences around the XML tag):\n" +
 		`<tool_call>{"name":"tool_name","arguments":{"arg":"value"}}</tool_call>` +
 		"\nIf no tool call is needed, reply directly to the user without <tool_call> tags." + forcedHint
+}
+
+// toolCallExample 从可用工具中生成一个具体的 <tool_call> 示例，提升弱遵循模型的工具调用率。
+func toolCallExample(tools []slimTool) string {
+	preferred := -1
+	for i, t := range tools {
+		low := strings.ToLower(t.Name)
+		if strings.Contains(low, "bash") || strings.Contains(low, "shell") || strings.Contains(low, "exec") || strings.Contains(low, "run") {
+			preferred = i
+			break
+		}
+	}
+	if preferred < 0 && len(tools) > 0 {
+		preferred = 0
+	}
+	if preferred < 0 {
+		return `<tool_call>{"name":"tool_name","arguments":{}}</tool_call>`
+	}
+	t := tools[preferred]
+	argKey := "command"
+	argVal := "pwd && ls -la"
+	if !strings.Contains(strings.ToLower(t.Name), "bash") && !strings.Contains(strings.ToLower(t.Name), "shell") {
+		argKey, argVal = "path", "README.md"
+		if len(t.Parameters) > 0 {
+			var schema struct {
+				Properties map[string]struct {
+					Type string `json:"type"`
+				} `json:"properties"`
+			}
+			if json.Unmarshal(t.Parameters, &schema) == nil {
+				for k, v := range schema.Properties {
+					if v.Type == "string" {
+						argKey = k
+						if strings.Contains(strings.ToLower(k), "command") {
+							argVal = "pwd && ls -la"
+						} else if strings.Contains(strings.ToLower(k), "path") || strings.Contains(strings.ToLower(k), "file") {
+							argVal = "README.md"
+						} else {
+							argVal = "value"
+						}
+						break
+					}
+				}
+			}
+		}
+	}
+	keyJSON, _ := noEscapeJSON(argKey)
+	valJSON, _ := noEscapeJSON(argVal)
+	nameJSON, _ := noEscapeJSON(t.Name)
+	return "<tool_call>{\"name\":" + string(nameJSON) + ",\"arguments\":{" + string(keyJSON) + ":" + string(valJSON) + "}}</tool_call>"
+}
+
+// noEscapeJSON 与 json.Marshal 一致，但不把 &、<、> 转义为 \u0026 等，避免示例命令失真。
+func noEscapeJSON(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimRight(buf.Bytes(), "\n"), nil
 }
 
 func parseToolChoiceHint(toolChoice json.RawMessage) (forcedName, hint string) {
@@ -939,7 +1022,15 @@ func parseSingleToolCall(raw string, idx int) (parsedToolCall, bool) {
 		Arguments json.RawMessage `json:"arguments"`
 	}
 	if err := json.Unmarshal([]byte(raw), &obj); err != nil || strings.TrimSpace(obj.Name) == "" {
-		return parsedToolCall{}, false
+		// 部分模型输出多余右花括号（如 {"name":"bash","arguments":{...}}}），在严格 JSON 失败后
+		// 尝试首个完整 JSON 对象解析，避免把合法工具调用当成普通正文漏掉。
+		if repaired := firstJSONObject(raw); repaired != "" {
+			if err := json.Unmarshal([]byte(repaired), &obj); err != nil || strings.TrimSpace(obj.Name) == "" {
+				return parsedToolCall{}, false
+			}
+		} else {
+			return parsedToolCall{}, false
+		}
 	}
 	argsStr := "{}"
 	if len(obj.Arguments) > 0 && string(obj.Arguments) != "null" {
@@ -955,6 +1046,42 @@ func parseSingleToolCall(raw string, idx int) (parsedToolCall, bool) {
 		Name:      strings.TrimSpace(obj.Name),
 		Arguments: argsStr,
 	}, true
+}
+
+// firstJSONObject 从可能带多余尾随字符的文本中截出首个完整 JSON 对象（用于容错解析畸形 tool_call）。
+func firstJSONObject(s string) string {
+	start := strings.IndexByte(s, '{')
+	if start < 0 {
+		return ""
+	}
+	depth := 0
+	inStr := false
+	escaped := false
+	for i := start; i < len(s); i++ {
+		c := s[i]
+		if inStr {
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inStr = true
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return s[start : i+1]
+			}
+		}
+	}
+	return ""
 }
 
 func openAIToolCallsJSON(calls []parsedToolCall) []any {

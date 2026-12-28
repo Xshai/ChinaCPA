@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"strings"
 	"time"
 
@@ -28,6 +29,11 @@ type soloToOpenAIStream struct {
 	created  int64
 	curEvent string // 当前事件名（event: 行设置，data: 行消费）
 	hasTools bool   // 本次流出现过 tool_calls（done 时修正 finish_reason）
+
+	// 首帧门控：prime 在返回给网关前同步驱动到首个有效输出或终态错误，
+	// 使 ChatStream 能在写出 200 之前对「流内 4011 风控 / 空回复」回退 task 通道。
+	sawContent bool
+	gateErr    *provider.Error
 }
 
 func newSoloToOpenAIStream(src io.ReadCloser, uid string, p *Provider, modelName string) *soloToOpenAIStream {
@@ -63,7 +69,7 @@ func (u *openAIUsage) toMap() map[string]any {
 	}
 	if u.CacheReadTokens > 0 || u.CacheWriteTokens > 0 {
 		m["prompt_tokens_details"] = map[string]any{
-			"cached_tokens":     u.CacheReadTokens,
+			"cached_tokens":      u.CacheReadTokens,
 			"cache_write_tokens": u.CacheWriteTokens,
 		}
 	}
@@ -95,19 +101,30 @@ func (s *soloToOpenAIStream) chunk(delta map[string]any, finish any, usage *open
 
 // Read 逐事件转换（Lazy：每次读填 s.buf）。
 func (s *soloToOpenAIStream) Read(out []byte) (int, error) {
-	for len(s.buf) == 0 {
-		if s.done {
-			return 0, io.EOF
-		}
+	s.fill()
+	if s.done && len(s.buf) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(out, s.buf)
+	s.buf = s.buf[n:]
+	return n, nil
+}
+
+// fill 驱动扫描直到产出至少一个输出块、流终态或门控错误。产出的字节保留在
+// s.buf 中（prime 预读不丢数据，随后的 Read 先消费它们）。
+func (s *soloToOpenAIStream) fill() {
+	for len(s.buf) == 0 && !s.done && s.gateErr == nil {
 		if !s.sc.Scan() {
 			s.done = true
 			s.src.Close()
-			// 流意外结束也补 [DONE]
-			s.buf = append(s.buf, []byte("data: [DONE]\n\n")...)
-			if len(s.buf) > 0 {
-				break
+			if !s.sawContent && !s.hasTools {
+				s.gateErr = &provider.Error{
+					Kind: provider.ErrUpstream, Code: "empty_reply",
+					Msg: "Trae 主通道未返回有效回复",
+				}
 			}
-			return 0, io.EOF
+			s.buf = append(s.buf, []byte("data: [DONE]\n\n")...)
+			return
 		}
 		line := s.sc.Text()
 		if ev, data, isData := parseSSELine(line); isData {
@@ -116,9 +133,40 @@ func (s *soloToOpenAIStream) Read(out []byte) (int, error) {
 			s.curEvent = ev
 		}
 	}
-	n := copy(out, s.buf)
-	s.buf = s.buf[n:]
-	return n, nil
+}
+
+// prime 在把流返回给网关前同步读到首个有效正文/工具块或终态/门控错误。
+// 与 fill 不同，它会穿透先于正文到达的 token_usage 等控制帧；预读到的 chunk
+// 全部追加进 s.buf，后续 Read 先消费，不丢字节。
+func (s *soloToOpenAIStream) prime() *provider.Error {
+	for s.gateErr == nil && !s.done && !s.sawContent && !s.hasTools {
+		if !s.sc.Scan() {
+			s.done = true
+			s.src.Close()
+			if !s.sawContent && !s.hasTools {
+				s.gateErr = &provider.Error{
+					Kind: provider.ErrUpstream, Code: "empty_reply",
+					Msg: "Trae 主通道未返回有效回复",
+				}
+			}
+			break
+		}
+		line := s.sc.Text()
+		if ev, data, isData := parseSSELine(line); isData {
+			s.buf = append(s.buf, s.handleEvent(s.curEvent, data)...)
+		} else if ev != "" {
+			s.curEvent = ev
+		}
+	}
+	// 上游正常收尾但整轮没有任何正文/工具（空回复）：同样判定为门控失败，
+	// 交由 ChatStream 在 auto 模式下回退加密 task 通道（对齐 work2api errTraeEmptyReply）。
+	if s.gateErr == nil && s.done && !s.sawContent && !s.hasTools {
+		s.gateErr = &provider.Error{
+			Kind: provider.ErrUpstream, Code: "empty_reply",
+			Msg: "Trae 主通道未返回有效回复",
+		}
+	}
+	return s.gateErr
 }
 
 // parseSSELine 解析 `event:xxx` / `data:{...}`；其他行忽略。
@@ -193,6 +241,7 @@ func (s *soloToOpenAIStream) handleEvent(evName string, dataLine string) []byte 
 			}
 		}
 		if len(delta) > 0 {
+			s.sawContent = true
 			out = append(out, sseWrap(s.chunk(delta, nil, nil))...)
 		}
 	case "token_usage":
@@ -233,6 +282,13 @@ func (s *soloToOpenAIStream) handleEvent(evName string, dataLine string) []byte 
 			// 上游未给错误详情：附带原始报文便于排查
 			rawBytes, _ := json.Marshal(raw)
 			msg = "upstream error (raw: " + string(rawBytes) + ")"
+		}
+		// 首帧门控：尚未产出正文/工具时，把流内错误归类，供 ChatStream 回退 task。
+		if !s.sawContent && !s.hasTools {
+			s.gateErr = classify(http.StatusOK, []byte(dataLine))
+			if s.gateErr.Msg == "" {
+				s.gateErr.Msg = msg
+			}
 		}
 		errObj, _ := json.Marshal(map[string]any{"error": map[string]any{"message": msg, "type": "upstream_error"}})
 		out = append(out, []byte("data: "+string(errObj)+"\n\n")...)

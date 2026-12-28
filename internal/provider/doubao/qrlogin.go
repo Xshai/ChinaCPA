@@ -279,7 +279,8 @@ func (p *Provider) StartLogin(ctx context.Context, callbackBase string) (*model.
 	}
 
 	if p.origin() == dbOrigin {
-		if client := findDoubaoClient(); client.BinPath != "" {
+		clients := collectDoubaoClients()
+		for _, client := range clients {
 			if err := p.startCDPLogin(ctx, client, sess); err == nil {
 				p.registerQRSession(sess)
 				bs := sess.cdp
@@ -293,8 +294,11 @@ func (p *Provider) StartLogin(ctx context.Context, callbackBase string) (*model.
 				page := strings.TrimSuffix(callbackBase, "/") + "/doubao/qrlogin?sid=" + url.QueryEscape(sess.id)
 				return &model.LoginSession{Provider: p.ID(), ID: sess.id, URL: page}, nil
 			} else {
-				log.Printf("DOUBAO CDP: 桌面端无头模式启动失败 (%v)，回退 HTTP 模式", err)
+				log.Printf("DOUBAO CDP: 客户端 %s 无头模式启动失败 (%v)，尝试下一个候选", client.BinPath, err)
 			}
+		}
+		if len(clients) == 0 {
+			log.Printf("DOUBAO CDP: 未找到可用的桌面客户端或 Chromium 内核，回退 HTTP 模式")
 		}
 	}
 

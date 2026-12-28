@@ -78,6 +78,9 @@ type Provider struct {
 	// 避免每轮对话都在侧边栏新建独立会话、重复上传全量上下文及触发高频新建会话风控。
 	convMu       sync.Mutex
 	convSessions map[string]*doubaoConvState
+
+	// agentCtx 方案 A 可选项目/工作区上下文；nil 时保持原有轻量提交形态。
+	agentCtx *AgentContext
 }
 
 const (
@@ -93,6 +96,11 @@ type doubaoConvState struct {
 	FirstUserAnchor  string // 首轮用户提问锚点（校验历史未被重写或清空）
 	ToolsInjected    bool   // 该豆包会话内是否已注入过 <tools> 协议说明
 	UpdatedAt        time.Time
+}
+
+// SetAgentContext 设置方案 A 的项目/工作区上下文；nil 或 Enabled=false 时关闭注入。
+func (p *Provider) SetAgentContext(ac *AgentContext) {
+	p.agentCtx = ac
 }
 
 // New 构造；imageLimit/videoLimit 为每日生成上限（<=0 用默认 50/10）。
@@ -1490,7 +1498,9 @@ func (p *Provider) ChatStream(ctx context.Context, a *model.Account, modelName s
 			if !p.paceAccountSubmit(ctx, a.UID) {
 				return nil, ctx.Err()
 			}
-			lv, sErr = p.submitKeepWithMode(ctx, a, textSubmitPayloadWithMeta(meta, prm, rm), rm.AgentMode == 1)
+			payload := textSubmitPayloadWithMeta(meta, prm, rm)
+			p.applyAgentContext(payload, a, meta.ConversationID == "")
+			lv, sErr = p.submitKeepWithMode(ctx, a, payload, rm.AgentMode == 1)
 			if sErr == nil {
 				return lv, nil
 			}

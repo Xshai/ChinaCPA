@@ -244,8 +244,8 @@ func (p *Provider) claimCheckinViaCDP(ctx context.Context, a *model.Account, use
 		port = p.cdpTestPort
 		targetURL = p.origin() + "/pc/agent-explore"
 	} else {
-		client := findDoubaoClient()
-		if client.BinPath == "" {
+		clients := collectDoubaoClients()
+		if len(clients) == 0 {
 			return false, 0, fmt.Errorf("未找到可用的豆包桌面客户端或 Chromium 内核")
 		}
 		profileDir := strings.TrimSpace(ids.ProfileDir)
@@ -263,9 +263,19 @@ func (p *Provider) claimCheckinViaCDP(ctx context.Context, a *model.Account, use
 		if err != nil {
 			return false, 0, fmt.Errorf("分配无头签到端口失败: %w", err)
 		}
-		bs, err = launchHeadlessClient(client, profileDir, port)
-		if err != nil {
-			return false, 0, fmt.Errorf("启动无头签到客户端失败: %w", err)
+		var client doubaoClientSpec
+		var lastErr error
+		for _, c := range clients {
+			bs, err = launchHeadlessClient(c, profileDir, port)
+			if err == nil {
+				client = c
+				break
+			}
+			lastErr = err
+			log.Printf("DOUBAO CDP: 签到客户端 %s 启动失败 (%v)，尝试下一个候选", c.BinPath, err)
+		}
+		if bs == nil {
+			return false, 0, fmt.Errorf("启动无头签到客户端失败: %w", lastErr)
 		}
 		defer bs.closeKeepProfile()
 		ids.ProfileDir = profileDir

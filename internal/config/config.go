@@ -26,6 +26,9 @@ type Config struct {
 
 	Doubao DoubaoConfig `json:"doubao"`
 
+	// Trae Trae 渠道配置（对话通道编排等）
+	Trae TraeConfig `json:"trae"`
+
 	// ModelAliases 模型别名：客户端写死的模型名 -> ChinaCPA 模型名。
 	// 例：{"gpt-5.2-codex": "workbuddy:glm-5.3", "claude-sonnet-4-6": "trae:glm-5.2"}
 	ModelAliases map[string]string `json:"model_aliases"`
@@ -64,6 +67,43 @@ type DoubaoConfig struct {
 	ImageDailyLimit int64 `json:"image_daily_limit"`
 	// VideoDailyLimit 每账号每日视频生成条数上限（本地计数，<=0 用默认 10）
 	VideoDailyLimit int64 `json:"video_daily_limit"`
+	// AgentContext 可选：客户端主动上报的项目/工作区上下文（方案 A，仅补齐 JSON 字段，
+	// 不启用桌面签名、DPoP 票据或本地 tool_local 回调链）。
+	AgentContext DoubaoAgentContext `json:"agent_context"`
+}
+
+// DoubaoAgentContext 对应豆包桌面端 /chat/completion 中的 project_id / general_task_param。
+// 留空时保持原有轻量提交形态，不向服务端外发任何本机路径或项目信息。
+type DoubaoAgentContext struct {
+	Enabled      bool                `json:"enabled"`
+	ProjectID    string              `json:"project_id"`
+	ProjectName  string              `json:"project_name"`
+	DeviceName   string              `json:"device_name"`
+	Workspace    string              `json:"workspace"`
+	FolderName   string              `json:"folder_name"`
+	ClientEnvID  string              `json:"client_env_id"`
+	SandboxID    string              `json:"sandbox_id"`
+	Folders      []DoubaoAgentFolder `json:"folders"`
+	SharedPaths  []string            `json:"shared_paths"`
+	SkillPaths   []string            `json:"skill_paths"`
+}
+
+// DoubaoAgentFolder 项目文件夹元数据（对齐 task_input_json.project_context.folders）。
+type DoubaoAgentFolder struct {
+	FolderName string `json:"folder_name"`
+	Path       string `json:"path"`
+	IsPrimary  bool   `json:"is_primary"`
+}
+
+// TraeConfig Trae 平台配置。
+type TraeConfig struct {
+	// TaskChannel 对话上游通道编排：
+	//   "auto"（默认）= 主通道 llm_utils_chat 优先，撞软风控/限流/上游故障/空回复时
+	//                   同账号回退加密 Agent Task 通道（create_agent_task，3.4.38 指纹），
+	//                   task 成功后该账号记忆 1 小时；
+	//   "solo" = 仅主通道（旧行为，3.4.28 指纹）；
+	//   "task" = 加密任务通道优先，失败回退主通道。
+	TaskChannel string `json:"task_channel"`
 }
 
 // PricingConfig 计价配置。
@@ -96,6 +136,7 @@ func Default() *Config {
 		},
 		Qwen:   QwenConfig{DailyRequestLimit: 2000},
 		Doubao: DoubaoConfig{ImageDailyLimit: 50, VideoDailyLimit: 10},
+		Trae:   TraeConfig{TaskChannel: "auto"},
 		Pricing: PricingConfig{
 			File:   "",
 			USDCNY: 7.1,
@@ -178,6 +219,11 @@ func (c *Config) normalize() {
 	}
 	if c.Doubao.VideoDailyLimit <= 0 {
 		c.Doubao.VideoDailyLimit = 10
+	}
+	switch c.Trae.TaskChannel {
+	case "auto", "solo", "task":
+	default:
+		c.Trae.TaskChannel = "auto"
 	}
 	if c.Pricing.USDCNY <= 0 {
 		c.Pricing.USDCNY = 7.1

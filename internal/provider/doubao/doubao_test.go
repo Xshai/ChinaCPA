@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -1939,5 +1940,211 @@ func TestStatefulMultiTurnConversationReusesSingleDoubaoConversationID(t *testin
 	cmFallback := payloads[4]["client_meta"].(map[string]any)
 	if cmFallback["conversation_id"] != "" || !strings.Contains(extractPrompt(payloads[4]), "package main") {
 		t.Fatalf("回退新建会话应携带完整历史上下文: %+v", cmFallback)
+	}
+}
+
+func TestApplyAgentContextInjectsProjectContext(t *testing.T) {
+	p := New(50, 10)
+	acct := &model.Account{UID: "u-ac", WebCookie: "sessionid=s; s_v_web_id=fp"}
+	p.SetAgentContext(&AgentContext{
+		Enabled:     true,
+		ProjectID:   "38437908928784130",
+		ProjectName: "MCP开发",
+		DeviceName:  "成都娱乐",
+		Workspace:   `D:\AI\CocosPlugs\NewProject`,
+		FolderName:  "NewProject",
+		Folders: []AgentFolder{
+			{FolderName: "NewProject", Path: `D:\AI\CocosPlugs\NewProject`, IsPrimary: true},
+			{FolderName: "cocos-creator-mcp", Path: `D:\AI\CocosPlugs\NewProject\extensions\cocos-creator-mcp`},
+		},
+		SharedPaths: []string{`D:\AI\CocosPlugs\NewProject`},
+		SkillPaths:  []string{`C:\Users\xiong\Doubao\skills`},
+	})
+
+	payload := textSubmitPayloadWithMeta(convContinueMeta{}, "你好", resolveModel("doubao-2.1-pro"))
+	p.applyAgentContext(payload, acct, true)
+
+	opt := payload["option"].(map[string]any)
+	ext := payload["ext"].(map[string]any)
+	ci := opt["conversation_init_option"].(map[string]any)
+	if ci["project_id"] != "38437908928784130" {
+		t.Fatalf("conversation_init_option.project_id=%v", ci["project_id"])
+	}
+	ce := opt["conversation_init_ext"].(map[string]any)
+	agentTaskParamJSON, _ := ce["agent_task_param"].(string)
+	var agentTaskParam map[string]any
+	if err := json.Unmarshal([]byte(agentTaskParamJSON), &agentTaskParam); err != nil {
+		t.Fatalf("conversation_init_ext.agent_task_param 非 JSON: %v", err)
+	}
+	if agentTaskParam["workspace"] != `D:\AI\CocosPlugs\NewProject` || agentTaskParam["local_app_id"] != dbDesktopAid {
+		t.Fatalf("agent_task_param 内容错误: %+v", agentTaskParam)
+	}
+	if agentTaskParam["local_device_id"] == "" {
+		t.Fatalf("agent_task_param 缺少 local_device_id: %+v", agentTaskParam)
+	}
+
+	gtp, ok := opt["general_task_param"].(map[string]any)
+	if !ok {
+		t.Fatalf("option.general_task_param 缺失")
+	}
+	// 方案 A 不声明本地沙箱运行时，避免触发 tool_local 回调链
+	if _, exists := gtp["runtime_type"]; exists {
+		t.Fatalf("方案 A 不应声明 runtime_type")
+	}
+	clientOpt, _ := gtp["client_option"].(map[string]any)
+	if _, exists := clientOpt["enable_sandbox"]; exists {
+		t.Fatalf("方案 A 不应声明 enable_sandbox")
+	}
+	taskInputJSON, _ := gtp["task_input_json"].(string)
+	var taskInput map[string]any
+	if err := json.Unmarshal([]byte(taskInputJSON), &taskInput); err != nil {
+		t.Fatalf("task_input_json 非 JSON: %v", err)
+	}
+	pc, _ := taskInput["project_context"].(map[string]any)
+	if pc["project_id"] != "38437908928784130" || pc["project_name"] != "MCP开发" {
+		t.Fatalf("project_context 错误: %+v", pc)
+	}
+	folders, _ := pc["folders"].([]any)
+	if len(folders) != 2 {
+		t.Fatalf("project_context.folders 长度=%d", len(folders))
+	}
+	if home, _ := taskInput["home_dir"].(string); home == "" {
+		t.Fatalf("task_input_json 缺少 home_dir")
+	}
+	extGTP, _ := ext["general_task_param"].(string)
+	if extGTP == "" {
+		t.Fatalf("ext.general_task_param 缺失")
+	}
+	var extGTPMap map[string]any
+	if err := json.Unmarshal([]byte(extGTP), &extGTPMap); err != nil {
+		t.Fatalf("ext.general_task_param 非 JSON: %v", err)
+	}
+	if extGTPMap["task_input_json"] != taskInputJSON {
+		t.Fatalf("ext.general_task_param 与 option.general_task_param 不一致")
+	}
+	if initOpt, _ := ext["conversation_init_option"].(string); !strings.Contains(initOpt, `"project_id":"38437908928784130"`) {
+		t.Fatalf("ext.conversation_init_option 缺少 project_id: %q", initOpt)
+	}
+
+	// 续接轮次不注入 conversation_init_option.project_id，但仍带 general_task_param
+	cont := textSubmitPayloadWithMeta(convContinueMeta{ConversationID: "conv-1"}, "继续", resolveModel("doubao-2.1-pro"))
+	p.applyAgentContext(cont, acct, false)
+	if _, exists := cont["option"].(map[string]any)["conversation_init_option"]; exists {
+		t.Fatalf("续接轮次不应带 conversation_init_option")
+	}
+	if _, exists := cont["option"].(map[string]any)["general_task_param"]; !exists {
+		t.Fatalf("续接轮次仍应带 general_task_param")
+	}
+}
+
+func TestApplyAgentContextDisabledKeepsPayloadUnchanged(t *testing.T) {
+	p := New(50, 10)
+	payload := textSubmitPayload("", "你好", resolveModel("doubao-2.1-pro"))
+	p.applyAgentContext(payload, &model.Account{UID: "u-ac"}, true)
+	if _, exists := payload["option"].(map[string]any)["general_task_param"]; exists {
+		t.Fatalf("未启用 AgentContext 时不应注入 general_task_param")
+	}
+}
+
+func TestChatStreamInjectsAgentContextWithoutChangingAgentMode(t *testing.T) {
+	var payloads []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatalf("decode body: %v", err)
+		}
+		payloads = append(payloads, body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "event: SSE_ACK\ndata: {\"ack_client_meta\":{\"conversation_id\":\"conv-ac\",\"section_id\":\"s1\"}}\n\n")
+		_, _ = io.WriteString(w, "event: CHUNK_DELTA\ndata: {\"text\":\"你好\"}\n\n")
+		_, _ = io.WriteString(w, "event: SSE_REPLY_END\ndata: {\"end_type\":1,\"msg_finish_attr\":{\"brief\":\"你好\"}}\n\n")
+	}))
+	defer srv.Close()
+
+	p := New(50, 10)
+	p.apiOrigin = srv.URL
+	p.http = srv.Client()
+	p.streamHTTP = srv.Client()
+	p.SetAgentContext(&AgentContext{
+		Enabled:     true,
+		ProjectID:   "38437908928784130",
+		ProjectName: "MCP开发",
+		Workspace:   `D:\AI\CocosPlugs\NewProject`,
+	})
+
+	acct := &model.Account{UID: "u-ac", WebCookie: "sessionid=s; s_v_web_id=fp"}
+	req := `{"stream":false,"messages":[{"role":"user","content":"你好"}]}`
+	res, err := p.ChatStream(context.Background(), acct, "doubao-2.1-pro", []byte(req))
+	if err != nil {
+		t.Fatalf("ChatStream err: %v", err)
+	}
+	_, _ = io.ReadAll(res.Body)
+	res.Body.Close()
+
+	if len(payloads) != 1 {
+		t.Fatalf("期望 1 次提交，实际 %d", len(payloads))
+	}
+	opt := payloads[0]["option"].(map[string]any)
+	if opt["agent_mode"] != float64(resolveModel("doubao-2.1-pro").AgentMode) {
+		t.Fatalf("方案 A 不应改动原 agent_mode: %v (%T)", opt["agent_mode"], opt["agent_mode"])
+	}
+	gtp, _ := opt["general_task_param"].(map[string]any)
+	if gtp == nil {
+		t.Fatalf("缺少 general_task_param")
+	}
+	var taskInput map[string]any
+	if err := json.Unmarshal([]byte(gtp["task_input_json"].(string)), &taskInput); err != nil {
+		t.Fatalf("task_input_json 非 JSON: %v", err)
+	}
+	pc, _ := taskInput["project_context"].(map[string]any)
+	if pc["project_name"] != "MCP开发" {
+		t.Fatalf("project_context.project_name=%v", pc["project_name"])
+	}
+	folders, _ := pc["folders"].([]any)
+	if len(folders) != 1 {
+		t.Fatalf("未显式配置 folders 时应由 workspace 生成 1 项，实际 %d", len(folders))
+	}
+	f0 := folders[0].(map[string]any)
+	if f0["path"] != `D:\AI\CocosPlugs\NewProject` || f0["folder_name"] != filepath.Base(`D:\AI\CocosPlugs\NewProject`) {
+		t.Fatalf("自动生成的 folder 错误: %+v", f0)
+	}
+	if _, ok := taskInput["home_dir"]; !ok {
+		t.Fatalf("缺少 home_dir")
+	}
+}
+
+func TestBuildPromptToolExecutionCueAtTail(t *testing.T) {
+	var bash chatTool
+	bash.Type = "function"
+	bash.Function.Name = "bash"
+	bash.Function.Description = "Execute a shell command"
+	bash.Function.Parameters = json.RawMessage(`{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}`)
+
+	prompt := buildPrompt([]chatMessage{
+		{Role: "system", Content: json.RawMessage(`"You are a coding agent. Use tools when helpful."`)},
+		{Role: "user", Content: json.RawMessage(`"当前项目是做什么的"`)},
+	}, []chatTool{bash}, nil)
+
+	tailPos := strings.Index(prompt, "You have access to the following tools:")
+	cuePos := strings.Index(prompt, "IMPORTANT:")
+	userPos := strings.Index(prompt, "当前项目是做什么的")
+	if tailPos < 0 || cuePos < 0 || userPos < 0 {
+		t.Fatalf("prompt 缺少 tools/强约束/用户问题: %s", prompt)
+	}
+	if cuePos < userPos || tailPos < userPos {
+		t.Fatalf("强约束与 <tools> 说明应位于用户问题之后，actual cue=%d tail=%d user=%d", cuePos, tailPos, userPos)
+	}
+	if !strings.Contains(prompt, `<tool_call>{"name":"bash","arguments":{"command":"pwd && ls -la"}}</tool_call>`) {
+		t.Fatalf("缺少具体工具示例: %s", prompt)
+	}
+}
+
+func TestParseSingleToolCallRepairsExtraBraces(t *testing.T) {
+	tc, ok := parseSingleToolCall(`{"name":"bash","arguments":{"command":"ls -la"}}}`, 0)
+	if !ok || tc.Name != "bash" || tc.Arguments != `{"command":"ls -la"}` {
+		t.Fatalf("容错解析失败: ok=%v tc=%+v", ok, tc)
+	}
+	if _, ok := parseSingleToolCall(`{"name":"bash","arguments":{"command":`, 0); ok {
+		t.Fatalf("未闭合 JSON 不应被解析为工具调用")
 	}
 }

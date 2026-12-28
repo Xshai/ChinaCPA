@@ -9,11 +9,14 @@ import (
 	"fmt"
 	"math/big"
 	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
+	"chinacpa/internal/model"
 	"chinacpa/internal/provider"
 )
 
@@ -420,6 +423,160 @@ func textSubmitPayloadWithMeta(meta convContinueMeta, prompt string, rm resolved
 		ext["use_deep_think"] = strconv.Itoa(rm.DeepThink)
 	}
 	return p
+}
+
+// AgentContext 方案 A：客户端主动上报的项目/工作区上下文（仅补 JSON 字段，
+// 不启用桌面签名、DPoP 票据或本地 tool_local 回调链）。
+type AgentContext struct {
+	Enabled     bool
+	ProjectID   string
+	ProjectName string
+	DeviceName  string
+	Workspace   string
+	FolderName  string
+	ClientEnvID string
+	SandboxID   string
+	Folders     []AgentFolder
+	SharedPaths []string
+	SkillPaths  []string
+}
+
+// AgentFolder 项目文件夹元数据（对齐 task_input_json.project_context.folders）。
+type AgentFolder struct {
+	FolderName string
+	Path       string
+	IsPrimary  bool
+}
+
+// applyAgentContext 把项目/工作区上下文注入 /chat/completion payload。
+// 保持 agent_mode / runtime_type 不变，不声明本地沙箱，避免触发桌面 tool_local 回调链。
+func (p *Provider) applyAgentContext(payload map[string]any, a *model.Account, isNew bool) {
+	ac := p.agentCtx
+	if ac == nil || !ac.Enabled || ac.ProjectID == "" {
+		return
+	}
+	opt, ok := payload["option"].(map[string]any)
+	if !ok {
+		return
+	}
+	ext, ok := payload["ext"].(map[string]any)
+	if !ok {
+		return
+	}
+	deviceID := ""
+	if a != nil {
+		deviceID = p.seedOf(a).DeviceID
+	}
+	folders := make([]map[string]any, 0, max(1, len(ac.Folders)))
+	for _, f := range ac.Folders {
+		folders = append(folders, map[string]any{
+			"folder_name": f.FolderName,
+			"path":        f.Path,
+			"is_primary":  f.IsPrimary,
+		})
+	}
+	if len(folders) == 0 && ac.Workspace != "" {
+		folders = append(folders, map[string]any{
+			"folder_name": pick(ac.FolderName, filepath.Base(ac.Workspace)),
+			"path":        ac.Workspace,
+			"is_primary":  true,
+		})
+	}
+	sharedPaths := append([]string(nil), ac.SharedPaths...)
+	if len(sharedPaths) == 0 && ac.Workspace != "" {
+		sharedPaths = []string{ac.Workspace}
+	}
+	agentTaskParam := map[string]any{
+		"local_app_id": dbDesktopAid,
+	}
+	if ac.DeviceName != "" {
+		agentTaskParam["device_name"] = ac.DeviceName
+	}
+	if ac.FolderName != "" {
+		agentTaskParam["folder_name"] = ac.FolderName
+	}
+	if ac.Workspace != "" {
+		agentTaskParam["workspace"] = ac.Workspace
+	}
+	if deviceID != "" {
+		agentTaskParam["local_device_id"] = deviceID
+	}
+	projectCtx := map[string]any{
+		"project_id":       ac.ProjectID,
+		"projectUserRole":  "owner",
+		"folders":          folders,
+	}
+	if ac.ProjectName != "" {
+		projectCtx["project_name"] = ac.ProjectName
+	}
+	taskInput := map[string]any{
+		"agents_md":       map[string]any{"files": []any{}, "state": 2},
+		"schema_version":  1,
+		"project_context": projectCtx,
+		"localConnectors": []any{},
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		taskInput["home_dir"] = home
+	}
+	taskInputJSON, err := json.Marshal(taskInput)
+	if err != nil {
+		return
+	}
+	agentTaskParamJSON, err := json.Marshal(agentTaskParam)
+	if err != nil {
+		return
+	}
+	clientOpt := map[string]any{
+		"os":                 "Windows",
+		"shared_folder_path": sharedPaths,
+	}
+	if len(ac.SkillPaths) > 0 || ac.Workspace != "" {
+		skills := append([]string(nil), ac.SkillPaths...)
+		agentWorkspace := map[string]any{}
+		if ac.Workspace != "" {
+			agentWorkspace["agent_workspace"] = ac.Workspace
+		}
+		if len(skills) > 0 {
+			agentWorkspace["local_skill_paths"] = skills
+		}
+		clientOpt["agent_workspace"] = agentWorkspace
+	}
+	if ac.ClientEnvID != "" {
+		clientOpt["client_env_id"] = ac.ClientEnvID
+	}
+	if ac.SandboxID != "" {
+		clientOpt["sandbox_id"] = ac.SandboxID
+		clientOpt["sandbox_auth_type"] = 2
+	}
+	gtp := map[string]any{
+		"agent_task_param":  agentTaskParam,
+		"task_input_json":   string(taskInputJSON),
+		"client_option":     clientOpt,
+		"project_version":   "0",
+		"server_do_compare": true,
+	}
+	opt["general_task_param"] = gtp
+	if gtpJSON, err := json.Marshal(gtp); err == nil {
+		ext["general_task_param"] = string(gtpJSON)
+	}
+	if !isNew {
+		return
+	}
+	if ci, ok := opt["conversation_init_option"].(map[string]any); ok {
+		ci["project_id"] = ac.ProjectID
+	}
+	if ce, ok := opt["conversation_init_ext"].(map[string]any); ok {
+		ce["agent_task_param"] = string(agentTaskParamJSON)
+	}
+	if initOpt, ok := ext["conversation_init_option"].(string); ok {
+		var m map[string]any
+		if json.Unmarshal([]byte(initOpt), &m) == nil {
+			m["project_id"] = ac.ProjectID
+			if b, err := json.Marshal(m); err == nil {
+				ext["conversation_init_option"] = string(b)
+			}
+		}
+	}
 }
 
 // confirmPayload 确认轮（agent_mode=2，不带 ability）：上游反问参数时回一条「确认」。
